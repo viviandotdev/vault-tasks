@@ -367,14 +367,190 @@ fn trash_task(path: String) -> Result<(), String> {
     trash::delete(&p).map_err(|e| format!("Cannot move {path} to the Trash: {e}"))
 }
 
+/// The home server that holds the chess, Dredfit and BookNotes data.
+const STATS_HOST: &str = "vivian@192.168.1.31";
+/// The SSH key for STATS_HOST, relative to the home folder.
+const STATS_KEY: &str = ".ssh/id_viviandotdev";
+/// Runs on the server with `python3 -I -` and keeps running. Each second it checks the
+/// modified times of the chess and Dredfit files and of the vault's notes. On a change it
+/// prints one line {"chess", "reading", "reps"}: each maps YYYY-MM-DD to the day's count
+/// (puzzles, paragraphs, reps), or is null when its source fails. Every 30 seconds it prints
+/// an empty line, so it stops when the connection is gone.
+const STATS_SCRIPT: &str = r#"
+import collections, json, os, pathlib, re, time
+home = pathlib.Path.home()
+CHESS = home / "servers/chess/data/progress.json"
+DREDFIT = home / "servers/dredfit/data/library.json"
+VAULT = home / "vault"
+
+def notes():
+    for root, dirs, files in os.walk(VAULT):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for f in files:
+            if f.endswith(".md"):
+                yield os.path.join(root, f)
+
+def chess():
+    p = json.loads(CHESS.read_text())["progress"]
+    c = collections.Counter()
+    for s in p.get("sessions") or []:
+        c[s.get("date")] += len(s.get("puzzles") or [])
+    return c
+
+def reps():
+    lib = json.loads(DREDFIT.read_text())
+    c = collections.Counter()
+    for e in lib.get("exercises") or []:
+        if e.get("deletedAt") is None and e.get("trackingType") == 1:
+            for d in e.get("entries") or []:
+                c[d.get("date")] += d.get("progressValue") or 0
+    return c
+
+LOG = re.compile(r'^paragraph-activity:\s*"?([^"\n]*)', re.M)
+DAY = re.compile(r"(\d{4}-\d{2}-\d{2})=(\d+)")
+
+def reading():
+    c = collections.Counter()
+    for path in notes():
+        try:
+            text = open(path, encoding="utf-8", errors="ignore").read()
+        except OSError:
+            continue
+        for log in LOG.findall(text):
+            for day, n in DAY.findall(log):
+                c[day] += int(n)
+    return c
+
+def snapshot():
+    out = {}
+    for name, fn in (("chess", chess), ("reading", reading), ("reps", reps)):
+        try:
+            out[name] = {k: v for k, v in fn().items() if k and v > 0}
+        except Exception:
+            out[name] = None
+    return out
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+def signature():
+    times = [mtime(p) for p in notes()]
+    return (mtime(CHESS), mtime(DREDFIT), len(times), max((t for t in times if t), default=0))
+
+last, quiet = None, 0
+while True:
+    sig = signature()
+    if sig != last:
+        last, quiet = sig, 0
+        print(json.dumps(snapshot()), flush=True)
+    else:
+        quiet += 1
+        if quiet >= 30:
+            quiet = 0
+            print("", flush=True)
+    time.sleep(1)
+"#;
+
+/// The running ssh process, so the app can stop it when it quits.
+static WATCHER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+/// The last counts from the server, for a dashboard that opens after the first update.
+static LAST_ACTIVITY: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Runs STATS_SCRIPT over ssh until the connection ends. Sends each update as an
+/// "activity" event with {"data"}. Returns the error text when the connection ends.
+fn run_watcher(app: &tauri::AppHandle) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Command, Stdio};
+    use tauri::Emitter;
+    let Ok(home) = std::env::var("HOME") else { return "HOME is not set".into() };
+    let spawned = Command::new("/usr/bin/ssh")
+        .args([
+            "-i", &format!("{home}/{STATS_KEY}"),
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2",
+            STATS_HOST,
+            "python3 -I -",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => return format!("Cannot start ssh: {e}"),
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(STATS_SCRIPT.as_bytes()) {
+            let _ = child.kill();
+            return format!("Cannot send the script to the server: {e}");
+        }
+    }
+    let stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    *WATCHER.lock().unwrap() = Some(child);
+
+    if let Some(stdout) = stdout {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(data) = serde_json::from_str::<Value>(&line) {
+                *LAST_ACTIVITY.lock().unwrap() = Some(data.clone());
+                let _ = app.emit("activity", serde_json::json!({ "data": data }));
+            }
+        }
+    }
+    if let Some(mut child) = WATCHER.lock().unwrap().take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let mut err = String::new();
+    if let Some(stderr) = stderr.as_mut() {
+        let _ = stderr.read_to_string(&mut err);
+    }
+    let err = err.trim();
+    format!("Lost the connection to {STATS_HOST}{}", if err.is_empty() { String::new() } else { format!(": {err}") })
+}
+
+/// Starts the live link to the server once, and returns the last counts it sent.
+/// Later updates arrive as "activity" events: {"data"} or {"error"}.
+#[tauri::command]
+fn watch_activity(app: tauri::AppHandle) -> Option<Value> {
+    use std::sync::atomic::Ordering;
+    if !WATCHING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || loop {
+            use tauri::Emitter;
+            let error = run_watcher(&app);
+            let _ = app.emit("activity", serde_json::json!({ "error": error }));
+            // Try again after a pause, for example when the Mac comes back to the home network.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        });
+    }
+    LAST_ACTIVITY.lock().unwrap().clone()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![load_vault, save_task, create_task, rename_task, trash_task])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .invoke_handler(tauri::generate_handler![load_vault, save_task, create_task, rename_task, trash_task, watch_activity])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(mut child) = WATCHER.lock().unwrap().take() {
+                    let _ = child.kill();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

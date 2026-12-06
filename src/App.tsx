@@ -66,6 +66,21 @@ function App() {
   /** Until this time, a filter change keeps the selected task (it was opened on purpose). */
   const keepSelectionUntil = useRef(0);
   const [view, setView] = useState<"dashboard" | "area" | "tasks" | "projects">("dashboard");
+  // ⌘S hides or shows the sidebar. Remembered between launches.
+  const [sidebarHidden, setSidebarHidden] = useState(() => {
+    try {
+      return localStorage.getItem("sidebarHidden") === "1";
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("sidebarHidden", sidebarHidden ? "1" : "0");
+    } catch {
+      /* storage is optional */
+    }
+  }, [sidebarHidden]);
   /** A selected project opens its overview. Issues shows that project's tasks. */
   const [projectTab, setProjectTab] = useState<"overview" | "issues">("overview");
   const [projectActive, setProjectActive] = useState<string | null>(null);
@@ -920,6 +935,12 @@ function App() {
   // Keyboard shortcuts, as in vault-tasks. The dashboard handles its own keys (0–3, j/k, t, ⌘Z).
   const onKey = useRef<(e: KeyboardEvent) => void>(() => {});
   onKey.current = (event) => {
+    // ⌘S hides or shows the sidebar. Works everywhere.
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
+      event.preventDefault();
+      if (!event.repeat) setSidebarHidden((hidden) => !hidden);
+      return;
+    }
     // ⌘R reloads the vault from disk (instead of reloading the page). Works everywhere.
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "r") {
       event.preventDefault();
@@ -1102,8 +1123,13 @@ function App() {
   }, []);
 
   return (
-    <div className="layout">
+    <div className={`layout ${sidebarHidden ? "no-sidebar" : ""}`}>
       <aside className="sidebar">
+        {!vaultPath && (
+          <button className="primary" onClick={pickVault}>
+            Select Obsidian vault…
+          </button>
+        )}
         {vaultPath && (
           <div className="vault" title={vaultPath}>
             <span>{vaultPath.split("/").pop()}</span>
@@ -1282,9 +1308,6 @@ function App() {
             )}
           </div>
         )}
-        <button className="primary vault-pick" onClick={pickVault}>
-          {vaultPath ? "Change vault…" : "Select Obsidian vault…"}
-        </button>
       </aside>
 
       {view === "area" && vault && folder ? (

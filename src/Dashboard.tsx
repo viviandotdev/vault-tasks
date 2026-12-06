@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LIST_STEPS, isListShortcut, undoRedo } from "./shortcuts";
+import Activity from "./Activity";
 import {
   ACTIVE_STATUSES,
   areaName,
@@ -289,28 +290,16 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
 
   return (
     <div className="dashboard">
-      <header className="db-hero">
-        <span className="db-hero-icon">
-          <Icon name="list" size={24} />
-        </span>
-        <div>
-          <h1>Dashboard</h1>
-          <div className="db-chips">
-            <span className="db-chip">
-              <Icon name="check" size={12} />
-              {sum((a) => a.open.length)} active
-            </span>
-            <span className="db-chip">
-              <Icon name="inbox" size={12} />
-              {sum((a) => a.inbox)} in inboxes
-            </span>
-            <span className="db-chip">{sum((a) => a.projectsInProgress)} projects in progress</span>
-          </div>
-        </div>
+      <header className="db-welcome">
+        <h1>{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</h1>
+        <p>
+          {todayCount} {todayCount === 1 ? "task" : "tasks"} for today
+        </p>
       </header>
 
       <div className="db-grid">
         <div className="db-main">
+          <Activity />
           <section className="db-tasks">
             <header>
               <div className="db-tasks-title">
