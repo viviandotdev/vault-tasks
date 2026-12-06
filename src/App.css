@@ -53,6 +53,7 @@ button, input[type="text"], .search {
   border-right: 1px solid var(--border);
   overflow-y: auto;
 }
+.sidebar .vault-pick { margin-top: auto; }
 .sidebar h4 {
   margin: 14px 0 2px;
   font-size: 11px;
@@ -417,26 +418,11 @@ button, input[type="text"], .search {
 .db-grid { margin-top: 24px; }
 .db-label { margin: 0; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 
-.db-benches { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; margin-top: 12px; }
-.db-bench {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--surface);
-  text-align: left;
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
-}
-.db-bench-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.db-bench-name { font-size: 15px; font-weight: 600; }
-.db-bench .db-chips { margin-top: 2px; }
 .db-tile { display: flex; flex: none; align-items: center; justify-content: center; }
 .db-tile.lg { width: 48px; height: 48px; border-radius: 12px; }
 .db-tile.sm { width: 20px; height: 20px; border-radius: 5px; }
 
-.db-tasks { margin-top: 20px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.db-tasks { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
 .db-tasks > header {
   display: flex;
   flex-wrap: wrap;

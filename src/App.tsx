@@ -1104,9 +1104,6 @@ function App() {
   return (
     <div className="layout">
       <aside className="sidebar">
-        <button className="primary" onClick={pickVault}>
-          {vaultPath ? "Change vault…" : "Select Obsidian vault…"}
-        </button>
         {vaultPath && (
           <div className="vault" title={vaultPath}>
             <span>{vaultPath.split("/").pop()}</span>
@@ -1285,6 +1282,9 @@ function App() {
             )}
           </div>
         )}
+        <button className="primary vault-pick" onClick={pickVault}>
+          {vaultPath ? "Change vault…" : "Select Obsidian vault…"}
+        </button>
       </aside>
 
       {view === "area" && vault && folder ? (

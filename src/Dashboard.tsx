@@ -84,6 +84,11 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
         if (notes.length === 0) return null;
         const work = notes.filter(isWorkNote);
         const open = work.filter((t) => ACTIVE_STATUSES.has(statusValue(t))).sort(byPlan);
+        // The vault keeps the completion date in due; TaskNotes may write completedDate instead.
+        const isTodayDate = (v: unknown) => isDay(v) && daysFromToday(v) === 0;
+        const doneToday = work
+          .filter((t) => isCompleted(statusValue(t)) && (isTodayDate(t.frontmatter?.due) || isTodayDate(t.frontmatter?.completedDate)))
+          .sort((a, b) => title(a).localeCompare(title(b)));
         const name = areaName(folder);
         return {
           folder,
@@ -95,8 +100,8 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
           projectsInProgress: tasks.filter(
             (t) => isProjectNote(t) && areaOf(t) === folder.split("/")[0] && statusValue(t) === "in-progress",
           ).length,
-          // Today: only the tasks that are in progress.
-          today: open.filter((t) => statusValue(t) === "in-progress"),
+          // Today: tasks in progress, then tasks finished today.
+          today: [...open.filter((t) => statusValue(t) === "in-progress"), ...doneToday],
           // Recent: unfinished tasks created today or in the two days before.
           recent: work.filter((t) => {
             const created = t.frontmatter?.dateCreated;
@@ -306,28 +311,6 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
 
       <div className="db-grid">
         <div className="db-main">
-          <h2 className="db-label">Benches</h2>
-          <div className="db-benches">
-            {areas.map((a) => (
-              <div key={a.folder} className="db-bench">
-                <AreaTile area={a} size="lg" />
-                <span className="db-bench-text">
-                  <span className="db-bench-name">{a.name}</span>
-                  <span className="db-chips">
-                    <span className="db-chip muted" title="Active tasks">
-                      <Icon name="check" size={12} />
-                      {a.open.length}
-                    </span>
-                    <span className="db-chip muted" title="Active tasks without a project">
-                      <Icon name="inbox" size={12} />
-                      {a.inbox}
-                    </span>
-                  </span>
-                </span>
-              </div>
-            ))}
-          </div>
-
           <section className="db-tasks">
             <header>
               <div className="db-tasks-title">
@@ -386,7 +369,7 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
                   ...g.items.map((t) => row(t)),
                 ])}
             </ul>
-            {tab === "today" && todayCount === 0 && <p className="db-empty">No tasks in progress.</p>}
+            {tab === "today" && todayCount === 0 && <p className="db-empty">No tasks in progress or finished today.</p>}
             {tab === "recent" && recent.length === 0 && <p className="db-empty">No tasks created recently.</p>}
             {tab === "inbox" && inbox.length === 0 && <p className="db-empty">No tasks without a project.</p>}
             {selected && selected.open.length === 0 && <p className="db-empty">No active tasks.</p>}
