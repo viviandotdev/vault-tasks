@@ -57,12 +57,6 @@ function areaLook(name: string, index: number): { color: string; icon: IconName 
 
 const tint = (color: string, amount: number) => `color-mix(in oklab, ${color} ${amount}%, var(--surface))`;
 
-/** The day a task is meant for: the earlier of scheduled and due. */
-function planDay(t: Task) {
-  const days = [t.frontmatter?.scheduled, t.frontmatter?.due].filter(isDay).map(daysFromToday);
-  return days.length ? Math.min(...days) : undefined;
-}
-
 /** Sort by priority (highest first), then due date, then scheduled date, undated last, then title. */
 function byPriorityThenDue(priorities: Option[]) {
   const weight = (t: Task) => priorities.find((p) => p.value === str(t.frontmatter?.priority))?.weight ?? 0;
@@ -90,9 +84,6 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
         if (notes.length === 0) return null;
         const work = notes.filter(isWorkNote);
         const open = work.filter((t) => ACTIVE_STATUSES.has(statusValue(t))).sort(byPlan);
-        const doneToday = work.filter(
-          (t) => isCompleted(statusValue(t)) && isDay(t.frontmatter?.due) && daysFromToday(t.frontmatter!.due as string) === 0,
-        );
         const name = areaName(folder);
         return {
           folder,
@@ -104,8 +95,8 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
           projectsInProgress: tasks.filter(
             (t) => isProjectNote(t) && areaOf(t) === folder.split("/")[0] && statusValue(t) === "in-progress",
           ).length,
-          // Today: open tasks scheduled or due today or earlier, then tasks finished today.
-          today: [...open.filter((t) => (planDay(t) ?? 1) <= 0), ...doneToday.sort((a, b) => title(a).localeCompare(title(b)))],
+          // Today: only the tasks that are in progress.
+          today: open.filter((t) => statusValue(t) === "in-progress"),
           // Recent: unfinished tasks created today or in the two days before.
           recent: work.filter((t) => {
             const created = t.frontmatter?.dateCreated;
@@ -395,7 +386,7 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
                   ...g.items.map((t) => row(t)),
                 ])}
             </ul>
-            {tab === "today" && todayCount === 0 && <p className="db-empty">Nothing scheduled or due today.</p>}
+            {tab === "today" && todayCount === 0 && <p className="db-empty">No tasks in progress.</p>}
             {tab === "recent" && recent.length === 0 && <p className="db-empty">No tasks created recently.</p>}
             {tab === "inbox" && inbox.length === 0 && <p className="db-empty">No tasks without a project.</p>}
             {selected && selected.open.length === 0 && <p className="db-empty">No active tasks.</p>}
