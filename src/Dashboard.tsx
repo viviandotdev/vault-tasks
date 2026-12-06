@@ -63,10 +63,11 @@ function planDay(t: Task) {
   return days.length ? Math.min(...days) : undefined;
 }
 
-/** Sort by due date, then scheduled date, undated last, then title. */
-function byPlan(a: Task, b: Task) {
+/** Sort by priority (highest first), then due date, then scheduled date, undated last, then title. */
+function byPriorityThenDue(priorities: Option[]) {
+  const weight = (t: Task) => priorities.find((p) => p.value === str(t.frontmatter?.priority))?.weight ?? 0;
   const key = (t: Task) => str(t.frontmatter?.due || t.frontmatter?.scheduled || "9999").slice(0, 10);
-  return key(a).localeCompare(key(b)) || title(a).localeCompare(title(b));
+  return (a: Task, b: Task) => weight(b) - weight(a) || key(a).localeCompare(key(b)) || title(a).localeCompare(title(b));
 }
 
 function localToday() {
@@ -79,6 +80,8 @@ const title = (t: Task) => str(t.frontmatter?.title) || t.name;
 export default function Dashboard({ tasks, folders, statuses, priorities, onOpen, onSetStatus, onSetDue }: Props) {
   const isCompleted = (value: string) => statuses.find((s) => s.value === value)?.isCompleted ?? value === "done";
   const statusInfo = (value: string) => statuses.find((s) => s.value === value);
+
+  const byPlan = byPriorityThenDue(priorities);
 
   const areas = useMemo<Area[]>(() => {
     return folders
@@ -109,14 +112,14 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
             if (!isDay(created) || isCompleted(statusValue(t))) return false;
             const age = daysFromToday(created);
             return age <= 0 && age >= -2;
-          }),
+          }).sort(byPlan),
         };
       })
       .filter((a): a is Area => a !== null)
       // Develop, then Writing, then Life, then any other folder (the sidebar order).
       .sort((a, b) => AREA_ORDER.indexOf(a.icon) - AREA_ORDER.indexOf(b.icon));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tasks, folders, statuses]);
+  }, [tasks, folders, statuses, priorities]);
 
   const [tab, setTab] = useState<string>("today");
   const selected = areas.find((a) => a.folder === tab);
@@ -124,7 +127,12 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
   const todayCount = sum((a) => a.today.length);
   const recent = areas
     .flatMap((area) => area.recent.map((task) => ({ area, task })))
-    .sort((a, b) => str(b.task.frontmatter?.dateCreated).localeCompare(str(a.task.frontmatter?.dateCreated)));
+    // Newest day first; inside a day, the area lists' priority-then-due order.
+    .sort(
+      (a, b) =>
+        str(b.task.frontmatter?.dateCreated).slice(0, 10).localeCompare(str(a.task.frontmatter?.dateCreated).slice(0, 10)) ||
+        byPlan(a.task, b.task),
+    );
   const inbox = areas.flatMap((area) =>
     area.open.filter((task) => projectsOf(task).length === 0).map((task) => ({ area, task })),
   );
