@@ -373,12 +373,20 @@ const STATS_HOST: &str = "vivian@192.168.1.31";
 const STATS_KEY: &str = ".ssh/id_viviandotdev";
 /// Runs on the server with `python3 -I -` and keeps running. Each second it checks the
 /// modified times of the chess and Dredfit files and of the vault's notes. On a change it
-/// prints one line {"chess", "reading", "reps"}: each maps YYYY-MM-DD to the day's count
-/// (puzzles, paragraphs, reps), or is null when its source fails. Every 30 seconds it prints
-/// an empty line, so it stops when the connection is gone.
+/// prints one line {"chess", "reading", "reps", "steps"}: each maps YYYY-MM-DD to the day's
+/// count (puzzles, paragraphs, Pull up reps, Steps), or is null when its source fails.
+/// It stops when its stdin closes, which happens when the app (and so ssh) ends. Every 30
+/// seconds it also prints an empty line, so it stops when the connection is gone.
 const STATS_SCRIPT: &str = r#"
-import collections, json, os, pathlib, re, time
+import collections, json, os, pathlib, re, sys, threading, time
 home = pathlib.Path.home()
+
+def exit_when_app_quits():
+    # The app holds ssh's stdin open; it closes when the app ends, even after a crash.
+    sys.stdin.read()
+    os._exit(0)
+
+threading.Thread(target=exit_when_app_quits, daemon=True).start()
 CHESS = home / "servers/chess/data/progress.json"
 DREDFIT = home / "servers/dredfit/data/library.json"
 VAULT = home / "vault"
@@ -397,11 +405,12 @@ def chess():
         c[s.get("date")] += len(s.get("puzzles") or [])
     return c
 
-def reps():
+def habit(title):
+    """Daily progress of the Dredfit habit with this title (case ignored)."""
     lib = json.loads(DREDFIT.read_text())
     c = collections.Counter()
     for e in lib.get("exercises") or []:
-        if e.get("deletedAt") is None and e.get("trackingType") == 1:
+        if e.get("deletedAt") is None and str(e.get("title", "")).strip().lower() == title:
             for d in e.get("entries") or []:
                 c[d.get("date")] += d.get("progressValue") or 0
     return c
@@ -423,7 +432,12 @@ def reading():
 
 def snapshot():
     out = {}
-    for name, fn in (("chess", chess), ("reading", reading), ("reps", reps)):
+    for name, fn in (
+        ("chess", chess),
+        ("reading", reading),
+        ("reps", lambda: habit("pull up")),
+        ("steps", lambda: habit("steps")),
+    ):
         try:
             out[name] = {k: v for k, v in fn().items() if k and v > 0}
         except Exception:
@@ -454,6 +468,10 @@ while True:
     time.sleep(1)
 "#;
 
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The running ssh process, so the app can stop it when it quits.
 static WATCHER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 /// The last counts from the server, for a dashboard that opens after the first update.
@@ -463,7 +481,7 @@ static WATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Runs STATS_SCRIPT over ssh until the connection ends. Sends each update as an
 /// "activity" event with {"data"}. Returns the error text when the connection ends.
 fn run_watcher(app: &tauri::AppHandle) -> String {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
     use std::process::{Command, Stdio};
     use tauri::Emitter;
     let Ok(home) = std::env::var("HOME") else { return "HOME is not set".into() };
@@ -475,7 +493,8 @@ fn run_watcher(app: &tauri::AppHandle) -> String {
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=2",
             STATS_HOST,
-            "python3 -I -",
+            // The script goes in the command as hex, so stdin stays free to signal the app's end.
+            &format!("python3 -I -c \"exec(bytes.fromhex('{}').decode())\"", hex(STATS_SCRIPT)),
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -485,12 +504,8 @@ fn run_watcher(app: &tauri::AppHandle) -> String {
         Ok(c) => c,
         Err(e) => return format!("Cannot start ssh: {e}"),
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(STATS_SCRIPT.as_bytes()) {
-            let _ = child.kill();
-            return format!("Cannot send the script to the server: {e}");
-        }
-    }
+    // Kept open until this function returns. The script exits when it closes.
+    let _stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     *WATCHER.lock().unwrap() = Some(child);

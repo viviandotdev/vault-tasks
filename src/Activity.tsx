@@ -4,33 +4,42 @@ import { useEffect, useState } from "react";
 
 /** YYYY-MM-DD → the day's count. */
 type Counts = Record<string, number>;
-type ActivityData = { chess: Counts | null; reading: Counts | null; reps: Counts | null };
-type ChartKey = keyof ActivityData | "steps";
+type ActivityData = { chess: Counts | null; reading: Counts | null; reps: Counts | null; steps: Counts | null };
+type ChartKey = keyof ActivityData;
 
 const WEEKS = 12;
 
-const CHARTS: { key: ChartKey; title: string; unit: string; color: string; mock?: boolean }[] = [
+/** Lucide icon paths (24×24, stroke). */
+const ICONS: Record<ChartKey, string[]> = {
+  chess: [
+    "M11.562 3.266a.5.5 0 0 1 .876 0L15.39 8.87a1 1 0 0 0 1.516.294L21.183 5.5a.5.5 0 0 1 .798.519l-2.834 10.246a1 1 0 0 1-.956.734H5.81a1 1 0 0 1-.957-.734L2.02 6.02a.5.5 0 0 1 .798-.519l4.276 3.664a1 1 0 0 0 1.516-.294z",
+    "M5 21h14",
+  ],
+  reading: [
+    "M12 7v14",
+    "M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z",
+  ],
+  reps: [
+    "M14.4 14.4 9.6 9.6",
+    "M18.657 21.485a2 2 0 1 1-2.829-2.828l-1.767 1.768a2 2 0 1 1-2.829-2.829l6.364-6.364a2 2 0 1 1 2.829 2.829l-1.768 1.767a2 2 0 1 1 2.828 2.829z",
+    "m21.5 21.5-1.4-1.4",
+    "M3.9 3.9 2.5 2.5",
+    "M6.404 12.768a2 2 0 1 1-2.829-2.829l1.768-1.767a2 2 0 1 1-2.828-2.829l2.828-2.828a2 2 0 1 1 2.829 2.828l1.767-1.768a2 2 0 1 1 2.829 2.829z",
+  ],
+  steps: [
+    "M4 16v-2.38C4 11.5 2.97 10.5 3 8c.03-2.72 1.49-6 4.5-6C9.37 2 10 3.8 10 5.5c0 3.11-2 5.66-2 8.68V16a2 2 0 1 1-4 0Z",
+    "M20 20v-2.38c0-2.12 1.03-3.12 1-5.62-.03-2.72-1.49-6-4.5-6C14.63 6 14 7.8 14 9.5c0 3.11 2 5.66 2 8.68V20a2 2 0 1 0 4 0Z",
+    "M16 17h4",
+    "M4 13h4",
+  ],
+};
+
+const CHARTS: { key: ChartKey; title: string; unit: string; color: string }[] = [
   { key: "chess", title: "Chess", unit: "puzzles", color: "var(--violet)" },
   { key: "reading", title: "Reading", unit: "paragraphs", color: "var(--blue)" },
   { key: "reps", title: "Reps", unit: "reps", color: "var(--green)" },
-  { key: "steps", title: "Steps", unit: "steps", color: "var(--orange)", mock: true },
+  { key: "steps", title: "Steps", unit: "steps", color: "var(--orange)" },
 ];
-
-/** Made-up steps for the last year until a real source exists. The same date always gets the same value. */
-function mockSteps(): Counts {
-  const counts: Counts = {};
-  const day = new Date();
-  for (let i = 0; i < 366; i++) {
-    const key = dayKey(day);
-    let h = 2166136261;
-    for (const ch of key) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
-    const r = (h >>> 0) / 4294967296;
-    if (r > 0.12) counts[key] = 2000 + Math.round(r * 12000);
-    day.setDate(day.getDate() - 1);
-  }
-  return counts;
-}
-const MOCK_STEPS = mockSteps();
 
 function dayKey(d: Date) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -62,17 +71,17 @@ function formatNumber(n: number) {
 }
 
 function Chart({
+  icon,
   title,
   unit,
   color,
   counts,
-  mock,
 }: {
+  icon: ChartKey;
   title: string;
   unit: string;
   color: string;
   counts: Counts | null | undefined;
-  mock?: boolean;
 }) {
   const weeks = WEEKS;
   const columns = weekColumns(weeks);
@@ -81,26 +90,22 @@ function Chart({
   const average = days.length ? total(days) / days.length : 0;
   const today = counts?.[days[days.length - 1]] ?? 0;
   const yesterday = counts?.[days[days.length - 2]] ?? 0;
-  // Today against yesterday. Hidden until there is activity on both days.
-  const change = yesterday > 0 && today > 0 ? Math.round(((today - yesterday) / yesterday) * 100) : null;
   const max = Math.max(0, ...days.map((d) => counts?.[d] ?? 0));
 
   return (
     <section className="act-card" style={{ "--act": color } as React.CSSProperties}>
-      <header>
-        <h3>{title}</h3>
-        <span className="act-sub">{mock ? `Mock data · ${weeks} weeks` : `${weeks} weeks`}</span>
-      </header>
       <div className="act-stat">
-        <span className="act-value" title={`${unit} today · ${formatNumber(yesterday)} yesterday · avg. ${formatNumber(average)} per day`}>
-          {counts === undefined ? "–" : formatNumber(today)}
+        <span className="act-icon" title={title} aria-label={title}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            {ICONS[icon].map((d) => (
+              <path key={d} d={d} />
+            ))}
+          </svg>
         </span>
-        {change !== null && (
-          <span className={`act-change ${change < 0 ? "down" : "up"}`}>
-            {change > 0 ? "+" : ""}
-            {change}%
-          </span>
-        )}
+        <span className="act-value" title={`${title}: ${unit} today · ${formatNumber(yesterday)} yesterday · avg. ${formatNumber(average)} per day`}>
+          {counts === undefined ? "–" : formatNumber(today)}
+          <small className="act-unit">{unit}</small>
+        </span>
       </div>
       {counts === null && <span className="act-caption">No data from the server</span>}
       <div className="act-grid">
@@ -164,11 +169,11 @@ export default function Activity() {
         {CHARTS.map((c) => (
           <Chart
             key={c.key}
+            icon={c.key}
             title={c.title}
             unit={c.unit}
             color={c.color}
-            mock={c.mock}
-            counts={c.key === "steps" ? MOCK_STEPS : data ? data[c.key] : undefined}
+            counts={data ? data[c.key] : undefined}
           />
         ))}
       </div>
