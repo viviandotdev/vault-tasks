@@ -117,8 +117,7 @@ export function relativeDay(value: string) {
   if (diff === 1) return "Tomorrow";
   if (diff === -1) return "Yesterday";
   if (diff > 1 && diff < 7) return date.toLocaleDateString(undefined, { weekday: "short" });
-  const sameYear = date.getFullYear() === new Date().getFullYear();
-  return date.toLocaleDateString(undefined, { month: "short", day: "numeric", ...(sameYear ? {} : { year: "numeric" }) });
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 const PALETTE = ["--blue", "--violet", "--teal", "--rose", "--orange", "--green", "--amber", "--red"];
