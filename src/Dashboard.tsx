@@ -14,6 +14,7 @@ import {
   projectColor,
   projectsOf,
   relativeDay,
+  type SmartList,
   splitProject,
   statusValue,
   str,
@@ -30,6 +31,8 @@ type Props = {
   onSetStatus: (task: Task, value: string) => void;
   /** "" clears the due date. */
   onSetDue: (task: Task, due: string) => void;
+  /** Open the daily note of a day (YYYY-MM-DD) in Obsidian. */
+  onOpenDaily: (day: string) => void;
 };
 
 type Area = {
@@ -72,11 +75,90 @@ function localToday() {
 
 const title = (t: Task) => str(t.frontmatter?.title) || t.name;
 
-export default function Dashboard({ tasks, folders, statuses, priorities, onOpen, onSetStatus, onSetDue }: Props) {
+const parseKey = (key: string) => new Date(`${key}T00:00`);
+const keyOf = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const addDays = (key: string, n: number) => {
+  const d = parseKey(key);
+  d.setDate(d.getDate() + n);
+  return keyOf(d);
+};
+const shortDay = (key: string) => parseKey(key).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+const STRIP_DAYS = 14;
+
+/** "Today" or the picked day's name, its date, and a strip of days to pick from. */
+function DayStrip({ day, today, onPick }: { day: string; today: string; onPick: (day: string) => void }) {
+  // The strip shows the week before the picked day and the week from it, so yesterday is always in view.
+  const [start, setStart] = useState(() => addDays(day, -7));
+  useEffect(() => {
+    if (day < start || day > addDays(start, STRIP_DAYS - 1)) setStart(addDays(day, -7));
+  }, [day, start]);
+  const days = Array.from({ length: STRIP_DAYS }, (_, i) => addDays(start, i));
+  const date = parseKey(day);
+  const heading =
+    day === today
+      ? "Today"
+      : day === addDays(today, -1)
+        ? "Yesterday"
+        : day === addDays(today, 1)
+          ? "Tomorrow"
+          : date.toLocaleDateString(undefined, { weekday: "long" });
+  return (
+    <header className="db-day">
+      <div className="db-day-top">
+        <div>
+          <h1>{heading}</h1>
+          <span className="db-day-date">{date.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })}</span>
+        </div>
+        <div className="db-day-nav">
+          <button className="db-day-today" onClick={() => onPick(today)} disabled={day === today}>
+            Today
+          </button>
+          <button className="db-day-arrow" onClick={() => setStart(addDays(start, -7))} title="Earlier" aria-label="Earlier">
+            <svg viewBox="0 0 16 16" aria-hidden>
+              <path d="M10 3.5 5.5 8 10 12.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+          <button className="db-day-arrow" onClick={() => setStart(addDays(start, 7))} title="Later" aria-label="Later">
+            <svg viewBox="0 0 16 16" aria-hidden>
+              <path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div className="db-days" role="tablist">
+        {days.map((d) => {
+          const when = parseKey(d);
+          return (
+            <button
+              key={d}
+              role="tab"
+              aria-selected={d === day}
+              className={`db-daybtn ${d === day ? "on" : ""} ${d === today ? "is-today" : ""}`}
+              onClick={() => onPick(d)}
+            >
+              <span className="db-daynum">{when.getDate()}</span>
+              <span className="db-dayname">{when.toLocaleDateString(undefined, { weekday: "short" })}</span>
+            </button>
+          );
+        })}
+      </div>
+    </header>
+  );
+}
+
+export default function Dashboard({ tasks, folders, statuses, priorities, onOpen, onSetStatus, onSetDue, onOpenDaily }: Props) {
   const isCompleted = (value: string) => statuses.find((s) => s.value === value)?.isCompleted ?? value === "done";
   const statusInfo = (value: string) => statuses.find((s) => s.value === value);
 
   const byPlan = byPriorityThenDue(priorities);
+
+  // The day the dashboard shows. Today unless a day in the strip is picked.
+  const todayKey = localToday();
+  const [pickedDay, setPickedDay] = useState<string | null>(null);
+  const day = pickedDay ?? todayKey;
+  const isToday = day === todayKey;
 
   const areas = useMemo<Area[]>(() => {
     return folders
@@ -86,9 +168,10 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
         const work = notes.filter(isWorkNote);
         const open = work.filter((t) => ACTIVE_STATUSES.has(statusValue(t))).sort(byPlan);
         // The vault keeps the completion date in due; TaskNotes may write completedDate instead.
-        const isTodayDate = (v: unknown) => isDay(v) && daysFromToday(v) === 0;
+        // The vault keeps the completion date in due; TaskNotes may write completedDate instead.
+        const onDay = (v: unknown) => isDay(v) && v.slice(0, 10) === day;
         const doneToday = work
-          .filter((t) => isCompleted(statusValue(t)) && (isTodayDate(t.frontmatter?.due) || isTodayDate(t.frontmatter?.completedDate)))
+          .filter((t) => isCompleted(statusValue(t)) && (onDay(t.frontmatter?.due) || onDay(t.frontmatter?.completedDate)))
           .sort((a, b) => title(a).localeCompare(title(b)));
         const name = areaName(folder);
         return {
@@ -101,8 +184,17 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
           projectsInProgress: tasks.filter(
             (t) => isProjectNote(t) && areaOf(t) === folder.split("/")[0] && statusValue(t) === "in-progress",
           ).length,
-          // Today: tasks in progress, then tasks finished today.
-          today: [...open.filter((t) => statusValue(t) === "in-progress"), ...doneToday],
+          // Today: tasks in progress, plus open tasks scheduled or due today, then tasks finished today.
+          // Another day: the open tasks scheduled or due on it, then the tasks finished on it.
+          today: [
+            ...open.filter(
+              (t) =>
+                (isToday && statusValue(t) === "in-progress") ||
+                onDay(t.frontmatter?.scheduled) ||
+                onDay(t.frontmatter?.due),
+            ),
+            ...doneToday,
+          ],
           // Recent: unfinished tasks created today or in the two days before.
           recent: work.filter((t) => {
             const created = t.frontmatter?.dateCreated;
@@ -116,7 +208,7 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
       // Develop, then Writing, then Life, then any other folder (the sidebar order).
       .sort((a, b) => AREA_ORDER.indexOf(a.icon) - AREA_ORDER.indexOf(b.icon));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tasks, folders, statuses, priorities]);
+  }, [tasks, folders, statuses, priorities, day, isToday]);
 
   const [tab, setTab] = useState<string>("today");
   const selected = areas.find((a) => a.folder === tab);
@@ -193,6 +285,13 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
         keyboardMove.current = true;
         setActive(next.path);
       }
+      return;
+    }
+
+    // o opens the daily note of the day the dashboard shows.
+    if (event.key.toLowerCase() === "o" && !event.shiftKey) {
+      event.preventDefault();
+      onOpenDaily(day);
       return;
     }
 
@@ -290,16 +389,14 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
 
   return (
     <div className="dashboard">
-      <header className="db-welcome">
-        <h1>{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</h1>
-        <p>
-          {todayCount} {todayCount === 1 ? "task" : "tasks"} for today
-        </p>
-      </header>
+      <DayStrip day={day} today={todayKey} onPick={(d) => setPickedDay(d === todayKey ? null : d)} />
+      <p className="db-day-sub">
+        {todayCount} {todayCount === 1 ? "task" : "tasks"} {isToday ? "for today" : "on this day"}
+      </p>
 
       <div className="db-grid">
         <div className="db-main">
-          <Activity />
+          <Activity day={day} />
           <section className="db-tasks">
             <header>
               <div className="db-tasks-title">
@@ -307,7 +404,7 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
               </div>
               <div className="db-tabs" role="tablist">
                 <button role="tab" aria-selected={tab === "today"} onClick={() => setTab("today")}>
-                  Today <span>{todayCount}</span>
+                  {isToday ? "Today" : shortDay(day)} <span>{todayCount}</span>
                 </button>
                 <button role="tab" aria-selected={tab === "recent"} onClick={() => setTab("recent")}>
                   Recent <span>{recent.length}</span>
@@ -358,7 +455,9 @@ export default function Dashboard({ tasks, folders, statuses, priorities, onOpen
                   ...g.items.map((t) => row(t)),
                 ])}
             </ul>
-            {tab === "today" && todayCount === 0 && <p className="db-empty">No tasks in progress or finished today.</p>}
+            {tab === "today" && todayCount === 0 && (
+              <p className="db-empty">{isToday ? "No tasks in progress, scheduled, due or finished today." : "No tasks scheduled, due or finished on this day."}</p>
+            )}
             {tab === "recent" && recent.length === 0 && <p className="db-empty">No tasks created recently.</p>}
             {tab === "inbox" && inbox.length === 0 && <p className="db-empty">No tasks without a project.</p>}
             {selected && selected.open.length === 0 && <p className="db-empty">No active tasks.</p>}
@@ -459,4 +558,46 @@ function Icon({ name, size }: { name: IconName | "list" | "check" | "inbox"; siz
       {paths[name]}
     </svg>
   );
+}
+
+/** Icon of a task list (All, Today, …), as on the iPhone. */
+export function ListIcon({ id }: { id: SmartList }) {
+  const common = { width: 18, height: 18, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round" as const, strokeLinejoin: "round" as const, "aria-hidden": true };
+  switch (id) {
+    case "all":
+      return (
+        <svg {...common}>
+          <path d="M3 13l2.5-7h13L21 13v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z" />
+          <path d="M3 13h5l1.5 2.5h5L16 13h5" />
+        </svg>
+      );
+    case "today":
+      return (
+        <svg {...common}>
+          <rect x="3.5" y="4.5" width="17" height="16" rx="2" />
+          <path d="M3.5 9h17M8 2.5v4M16 2.5v4" />
+        </svg>
+      );
+    case "scheduled":
+      return (
+        <svg {...common}>
+          <path d="M11 20.5H5.5a2 2 0 0 1-2-2v-12a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2V11M3.5 9h17M8 2.5v4M16 2.5v4" />
+          <circle cx="17.5" cy="17.5" r="4" />
+          <path d="M17.5 15.5v2l1.3 1" />
+        </svg>
+      );
+    case "anytime":
+      return (
+        <svg {...common}>
+          <path d="M12 12c-2-2.7-3.6-4-5.5-4a4 4 0 0 0 0 8c1.9 0 3.5-1.3 5.5-4zm0 0c2 2.7 3.6 4 5.5 4a4 4 0 0 0 0-8c-1.9 0-3.5 1.3-5.5 4z" />
+        </svg>
+      );
+    case "in-progress":
+      return (
+        <svg {...common} style={{ color: "#0066cc" }}>
+          <circle cx="12" cy="12" r="8.5" />
+          <path d="M12 5.5a6.5 6.5 0 0 1 0 13z" fill="currentColor" stroke="none" />
+        </svg>
+      );
+  }
 }

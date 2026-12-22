@@ -179,3 +179,71 @@ export function sortAreaFolders(folders: string[]) {
   };
   return [...folders].sort((a, b) => rank(a) - rank(b) || areaName(a).localeCompare(areaName(b)));
 }
+
+/** The task lists of the iPhone app, also on the Mac dashboard. */
+export type SmartList = "all" | "today" | "scheduled" | "anytime" | "in-progress";
+
+export const SMART_LISTS: { id: SmartList; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "today", label: "Today" },
+  { id: "scheduled", label: "Scheduled" },
+  { id: "anytime", label: "Anytime" },
+  { id: "in-progress", label: "In progress" },
+];
+
+function dayKey(value: unknown) {
+  const day = str(value).slice(0, 10);
+  return isDay(day) ? day : "";
+}
+
+/**
+ * iPhone Today list. On today: every in-progress task, open tasks scheduled or due
+ * that day or overdue, and tasks finished that day. Another day: open tasks
+ * scheduled or due that day, plus tasks finished that day.
+ */
+export function inTodayList(t: Task, day: string, isCompleted: (t: Task) => boolean): boolean {
+  if (!isWorkNote(t)) return false;
+  const due = dayKey(t.frontmatter?.due);
+  const scheduled = dayKey(t.frontmatter?.scheduled);
+  if (isCompleted(t)) return due === day || dayKey(t.frontmatter?.completedDate) === day;
+  const status = statusValue(t);
+  if (status !== "to-do" && status !== "in-progress") return false;
+  if (scheduled === day || due === day) return true;
+  const today = localDate();
+  if (day !== today) return false;
+  return status === "in-progress" || [scheduled, due].some((d) => d && d < today);
+}
+
+/** Due date, or the scheduled date when there is no due date. Undated tasks sort last. */
+export function todayDateKey(t: Task) {
+  return dayKey(t.frontmatter?.due) || dayKey(t.frontmatter?.scheduled) || "9999";
+}
+
+/**
+ * Is a work note (not a project or feature) in a list? As on the iPhone:
+ * All = not completed. Today = not completed, scheduled or due today or earlier.
+ * Scheduled = not completed, with a scheduled or due date. Anytime = not completed, no date.
+ * In progress = status in-progress.
+ */
+export function inSmartList(t: Task, id: SmartList, isCompleted: (t: Task) => boolean): boolean {
+  if (!isWorkNote(t) || isCompleted(t)) return false;
+  const dates = [str(t.frontmatter?.scheduled), str(t.frontmatter?.due)].map((d) => d.slice(0, 10)).filter(isDay);
+  switch (id) {
+    case "all":
+      return true;
+    case "in-progress":
+      return statusValue(t) === "in-progress";
+    case "anytime":
+      return dates.length === 0;
+    case "scheduled":
+      return dates.length > 0;
+    case "today": {
+      const today = localDate();
+      return dates.some((d) => d <= today);
+    }
+  }
+}
+
+export function localDate(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}

@@ -76,20 +76,28 @@ function Chart({
   unit,
   color,
   counts,
+  selected,
+  onAdd,
 }: {
   icon: ChartKey;
   title: string;
   unit: string;
   color: string;
   counts: Counts | null | undefined;
+  /** The day whose count shows, YYYY-MM-DD. */
+  selected: string;
+  /** Adds one to the selected day's count. */
+  onAdd?: () => void;
 }) {
   const weeks = WEEKS;
   const columns = weekColumns(weeks);
   const days = columns.flat().filter((d): d is string => d !== null);
   const total = (list: string[]) => list.reduce((n, d) => n + (counts?.[d] ?? 0), 0);
   const average = days.length ? total(days) / days.length : 0;
-  const today = counts?.[days[days.length - 1]] ?? 0;
-  const yesterday = counts?.[days[days.length - 2]] ?? 0;
+  const value = counts?.[selected] ?? 0;
+  const before = new Date(`${selected}T00:00`);
+  before.setDate(before.getDate() - 1);
+  const dayBefore = counts?.[dayKey(before)] ?? 0;
   const max = Math.max(0, ...days.map((d) => counts?.[d] ?? 0));
 
   return (
@@ -102,13 +110,21 @@ function Chart({
             ))}
           </svg>
         </span>
-        <span className="act-value" title={`${title}: ${unit} today · ${formatNumber(yesterday)} yesterday · avg. ${formatNumber(average)} per day`}>
-          {counts === undefined ? "–" : formatNumber(today)}
+        <span className="act-value" title={`${title} on ${selected}: ${value} ${unit} · ${formatNumber(dayBefore)} the day before · avg. ${formatNumber(average)} per day`}>
+          {counts === undefined ? "–" : formatNumber(value)}
           <small className="act-unit">{unit}</small>
         </span>
+        {onAdd && (
+          <button type="button" className="act-plus" aria-label="Add a rep" title="Add a rep" onClick={onAdd}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden>
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+          </button>
+        )}
       </div>
       {counts === null && <span className="act-caption">No data from the server</span>}
-      <div className="act-grid">
+      <div className="act-grid" style={{ "--weeks": weeks } as React.CSSProperties}>
         {columns.flatMap((week, w) =>
           week.map((day, d) =>
             day === null ? (
@@ -116,7 +132,7 @@ function Chart({
             ) : (
               <span
                 key={day}
-                className={`act-cell l${level(counts?.[day] ?? 0, max)}`}
+                className={`act-cell l${level(counts?.[day] ?? 0, max)} ${day === selected ? "sel" : ""}`}
                 title={`${day}: ${counts?.[day] ?? 0} ${unit}`}
               />
             ),
@@ -137,9 +153,29 @@ function Chart({
 }
 
 /** Contribution charts for chess, reading and reps, kept live from the home server. */
-export default function Activity() {
+export default function Activity({ day }: { day: string }) {
   const [data, setData] = useState<ActivityData | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  function addRep() {
+    setData((d) => {
+      if (!d) return d;
+      const reps = { ...(d.reps ?? {}) };
+      reps[day] = (reps[day] ?? 0) + 1;
+      return { ...d, reps };
+    });
+    invoke("increment_reps", { day }).catch((e) => {
+      setData((d) => {
+        if (!d) return d;
+        const reps = { ...(d.reps ?? {}) };
+        const next = (reps[day] ?? 1) - 1;
+        if (next > 0) reps[day] = next;
+        else delete reps[day];
+        return { ...d, reps };
+      });
+      setError(String(e));
+    });
+  }
 
   // The server sends new counts whenever its data changes; see watch_activity in lib.rs.
   useEffect(() => {
@@ -174,6 +210,8 @@ export default function Activity() {
             unit={c.unit}
             color={c.color}
             counts={data ? data[c.key] : undefined}
+            selected={day}
+            onAdd={c.key === "reps" ? addRep : undefined}
           />
         ))}
       </div>

@@ -2,6 +2,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tauri::Manager;
 
 #[derive(Serialize)]
 struct Task {
@@ -188,15 +189,28 @@ fn mtime_ms(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Write a task note. Refuses when the file changed on disk since `expected_mtime`
-/// (for example, an edit in Obsidian or an iCloud sync). Returns the new mtime.
+/// True when the file differs from the version the app last read or wrote. A new mtime alone
+/// is not a change when the text is still `expected_content`: iCloud and Obsidian touch new
+/// notes a moment after the app creates them, without changing the text.
+fn changed_on_disk(path: &Path, expected_mtime: u64, expected_content: Option<&str>) -> bool {
+    if mtime_ms(path) == expected_mtime {
+        return false;
+    }
+    match expected_content {
+        Some(expected) => fs::read_to_string(path).map(|text| text != expected).unwrap_or(true),
+        None => true,
+    }
+}
+
+/// Write a task note. Refuses when the file changed on disk since the app last read or wrote
+/// it: see `changed_on_disk`. Returns the new mtime.
 #[tauri::command]
-fn save_task(path: String, content: String, expected_mtime: u64) -> Result<u64, String> {
+fn save_task(path: String, content: String, expected_mtime: u64, expected_content: Option<String>) -> Result<u64, String> {
     let p = PathBuf::from(&path);
     if !is_markdown(&p) || !p.is_file() {
         return Err(format!("Not an existing markdown file: {path}"));
     }
-    if mtime_ms(&p) != expected_mtime {
+    if changed_on_disk(&p, expected_mtime, expected_content.as_deref()) {
         return Err("The file changed on disk. Reload the vault (↻) before you edit it again.".into());
     }
     fs::write(&p, content).map_err(|e| format!("Cannot save {path}: {e}"))?;
@@ -301,7 +315,7 @@ struct RenamedTask {
 
 /// Rename a task note to `name` and update wikilinks in the vault. The title lives in the filename.
 #[tauri::command]
-fn rename_task(path: String, name: String, expected_mtime: u64, vault: String) -> Result<RenamedTask, String> {
+fn rename_task(path: String, name: String, expected_mtime: u64, expected_content: Option<String>, vault: String) -> Result<RenamedTask, String> {
     let name = name.trim().strip_suffix(".md").unwrap_or(name.trim()).trim();
     if name.is_empty() {
         return Err("The title is empty.".into());
@@ -313,7 +327,7 @@ fn rename_task(path: String, name: String, expected_mtime: u64, vault: String) -
     if !is_markdown(&p) || !p.is_file() {
         return Err(format!("Not an existing markdown file: {path}"));
     }
-    if mtime_ms(&p) != expected_mtime {
+    if changed_on_disk(&p, expected_mtime, expected_content.as_deref()) {
         return Err("The file changed on disk. Reload the vault (↻) before you edit it again.".into());
     }
     let old = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
@@ -367,12 +381,158 @@ fn trash_task(path: String) -> Result<(), String> {
     trash::delete(&p).map_err(|e| format!("Cannot move {path} to the Trash: {e}"))
 }
 
-/// The home server that holds the chess, Dredfit and BookNotes data.
-const STATS_HOST: &str = "vivian@192.168.1.31";
+fn is_image(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "avif" | "bmp")
+    )
+}
+
+/// The first file named `name` under `dir`, skipping hidden folders.
+fn find_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_hidden(&path) {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => dirs.push(path),
+            Ok(ft) if ft.is_file() && entry.file_name().to_string_lossy() == name => return Some(path),
+            _ => {}
+        }
+    }
+    dirs.iter().find_map(|d| find_file(d, name))
+}
+
+fn resolve_image_path(vault: &str, from: &str, target: &str) -> Result<(PathBuf, PathBuf), String> {
+    let root = fs::canonicalize(vault).map_err(|e| format!("Cannot open {vault}: {e}"))?;
+    let target = target.trim().trim_start_matches('/');
+    let rel = Path::new(target);
+    if !is_image(rel) {
+        return Err(format!("Not an image: {target}"));
+    }
+    let found = [Path::new(from).parent().map(|d| d.join(rel)), Some(root.join(rel))]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .or_else(|| rel.file_name().and_then(|n| find_file(&root, &n.to_string_lossy())))
+        .and_then(|p| fs::canonicalize(p).ok())
+        .filter(|p| p.starts_with(&root))
+        .ok_or_else(|| format!("Image not found: {target}"))?;
+    Ok((root, found))
+}
+
+/// The path of an image a note embeds, found as Obsidian finds it: next to the note, from the
+/// vault root, then by file name anywhere in the vault. The webview then loads the file itself
+/// through the asset protocol, which may read files inside the vault only.
+#[tauri::command]
+fn find_image(app: tauri::AppHandle, vault: String, from: String, target: String) -> Result<String, String> {
+    let (root, found) = resolve_image_path(&vault, &from, &target)?;
+    app.asset_protocol_scope()
+        .allow_directory(&root, true)
+        .map_err(|e| format!("Cannot allow {}: {e}", root.display()))?;
+    Ok(found.to_string_lossy().into_owned())
+}
+
+/// Resolve Obsidian's configured attachment folder (from `.obsidian/app.json`), falling back to
+/// the note's own directory.
+fn attachment_dir(root: &Path, from: &str) -> PathBuf {
+    let note_dir = Path::new(from)
+        .parent()
+        .map(Path::to_path_buf)
+        .filter(|p| p.starts_with(root))
+        .unwrap_or_else(|| root.to_path_buf());
+    let app_json = root.join(".obsidian").join("app.json");
+    let configured = fs::read_to_string(&app_json)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("attachmentFolderPath")?.as_str().map(str::to_string));
+    match configured.as_deref().map(str::trim) {
+        Some("/") => root.to_path_buf(),
+        Some(".") | Some("./") => note_dir,
+        Some(rel) if rel.starts_with("./") => note_dir.join(rel.trim_start_matches("./")),
+        Some(rel) if !rel.is_empty() => root.join(rel.trim_start_matches('/')),
+        _ => note_dir,
+    }
+}
+
+/// Save a pasted or dropped image into the vault's attachment folder and return its filename.
+#[tauri::command]
+fn save_image(app: tauri::AppHandle, vault: String, from: String, name: String, bytes: Vec<u8>) -> Result<String, String> {
+    let root = fs::canonicalize(&vault).map_err(|e| format!("Cannot open {vault}: {e}"))?;
+    let clean = Path::new(&name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid image name: {name}"))?;
+    let clean_path = Path::new(clean);
+    if !is_image(clean_path) {
+        return Err(format!("Unsupported image type: {clean}"));
+    }
+    let dir = attachment_dir(&root, &from);
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    let dir = fs::canonicalize(&dir).map_err(|e| format!("Cannot access {}: {e}", dir.display()))?;
+    if !dir.starts_with(&root) {
+        return Err("Attachment folder is outside the vault".into());
+    }
+    let stem = clean_path.file_stem().and_then(|s| s.to_str()).unwrap_or("Pasted image");
+    let ext = clean_path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let mut final_name = format!("{stem}.{ext}");
+    let mut dest = dir.join(&final_name);
+    let mut n = 2u32;
+    while dest.exists() {
+        final_name = format!("{stem} {n}.{ext}");
+        dest = dir.join(&final_name);
+        n += 1;
+    }
+    fs::write(&dest, &bytes).map_err(|e| format!("Cannot save {}: {e}", dest.display()))?;
+    app.asset_protocol_scope()
+        .allow_directory(&root, true)
+        .map_err(|e| format!("Cannot allow {}: {e}", root.display()))?;
+    Ok(final_name)
+}
+
+/// Copy an embedded vault image to the system clipboard.
+#[tauri::command]
+fn copy_image(vault: String, from: String, target: String) -> Result<(), String> {
+    let (_, found) = resolve_image_path(&vault, &from, &target)?;
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"
+ObjC.import('AppKit');
+function run(argv) {
+  var img = $.NSImage.alloc.initWithContentsOfFile(argv[0]);
+  if (!img || img.isNil()) throw new Error('Cannot read image');
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  pb.writeObjects($.NSArray.arrayWithObject(img));
+}
+"#;
+        let out = std::process::Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", script, "--"])
+            .arg(&found)
+            .output()
+            .map_err(|e| format!("Cannot run osascript: {e}"))?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = found;
+        Err("Image copy is only supported on macOS".into())
+    }
+}
+
+/// The home server that holds the chess, Fitness and BookNotes data, at its Tailscale
+/// address. Tailscale works away from home, and macOS Local Network privacy does not apply.
+const STATS_HOST: &str = "vivian@100.103.87.35";
 /// The SSH key for STATS_HOST, relative to the home folder.
 const STATS_KEY: &str = ".ssh/id_viviandotdev";
 /// Runs on the server with `python3 -I -` and keeps running. Each second it checks the
-/// modified times of the chess and Dredfit files and of the vault's notes. On a change it
+/// modified times of the chess and Fitness files and of the vault's notes. On a change it
 /// prints one line {"chess", "reading", "reps", "steps"}: each maps YYYY-MM-DD to the day's
 /// count (puzzles, paragraphs, Pull up reps, Steps), or is null when its source fails.
 /// It stops when its stdin closes, which happens when the app (and so ssh) ends. Every 30
@@ -388,7 +548,7 @@ def exit_when_app_quits():
 
 threading.Thread(target=exit_when_app_quits, daemon=True).start()
 CHESS = home / "servers/chess/data/progress.json"
-DREDFIT = home / "servers/dredfit/data/library.json"
+FITNESS = home / "servers/fitness/data/library.json"
 VAULT = home / "vault"
 
 def notes():
@@ -406,8 +566,8 @@ def chess():
     return c
 
 def habit(title):
-    """Daily progress of the Dredfit habit with this title (case ignored)."""
-    lib = json.loads(DREDFIT.read_text())
+    """Daily progress of the Fitness habit with this title (case ignored)."""
+    lib = json.loads(FITNESS.read_text())
     c = collections.Counter()
     for e in lib.get("exercises") or []:
         if e.get("deletedAt") is None and str(e.get("title", "")).strip().lower() == title:
@@ -452,7 +612,7 @@ def mtime(path):
 
 def signature():
     times = [mtime(p) for p in notes()]
-    return (mtime(CHESS), mtime(DREDFIT), len(times), max((t for t in times if t), default=0))
+    return (mtime(CHESS), mtime(FITNESS), len(times), max((t for t in times if t), default=0))
 
 last, quiet = None, 0
 while True:
@@ -492,6 +652,10 @@ fn run_watcher(app: &tauri::AppHandle) -> String {
             "-o", "ConnectTimeout=5",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=2",
+            // Its own connection: a shared ControlMaster from ~/.ssh/config would run in the
+            // background, outlive the app, and take this session down when it ends.
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
             STATS_HOST,
             // The script goes in the command as hex, so stdin stays free to signal the app's end.
             &format!("python3 -I -c \"exec(bytes.fromhex('{}').decode())\"", hex(STATS_SCRIPT)),
@@ -551,12 +715,182 @@ fn watch_activity(app: tauri::AppHandle) -> Option<Value> {
     LAST_ACTIVITY.lock().unwrap().clone()
 }
 
+/// Logs one Pull up set on the Fitness server. `day` is YYYY-MM-DD; today uses the current
+/// time, and another day uses noon so the set lands on that calendar day.
+const INCREMENT_SCRIPT: &str = r#"
+import json, pathlib, sys, urllib.error, urllib.request
+from datetime import datetime
+
+day = sys.argv[1]
+home = pathlib.Path.home()
+token = ""
+for line in (home / "servers/fitness/.env").read_text().splitlines():
+    line = line.strip()
+    if line.startswith("FITNESS_TOKEN="):
+        token = line.split("=", 1)[1].strip().strip('"').strip("'")
+if not token:
+    raise SystemExit("FITNESS_TOKEN is missing")
+lib = json.loads((home / "servers/fitness/data/library.json").read_text())
+ex = next((e for e in lib.get("exercises") or []
+           if e.get("deletedAt") is None and str(e.get("title", "")).strip().lower() == "pull up"), None)
+if not ex:
+    raise SystemExit("Pull up exercise not found")
+now = datetime.now().astimezone()
+if now.strftime("%Y-%m-%d") == day:
+    at = now.isoformat(timespec="seconds")
+else:
+    at = datetime.fromisoformat(day + "T12:00:00").replace(tzinfo=now.tzinfo).isoformat(timespec="seconds")
+req = urllib.request.Request(
+    "http://127.0.0.1:8084/api/exercises/%s/log-set" % ex["uuid"],
+    data=json.dumps({"at": at}).encode(),
+    method="POST",
+    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as res:
+        res.read()
+except urllib.error.HTTPError as e:
+    raise SystemExit("Fitness API HTTP %s" % e.code)
+except urllib.error.URLError as e:
+    raise SystemExit("Fitness API: %s" % e.reason)
+print("ok")
+"#;
+
+fn valid_day(day: &str) -> bool {
+    let b = day.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn increment_reps_now(day: &str) -> Result<(), String> {
+    use std::process::Command;
+    if !valid_day(day) {
+        return Err("Bad day".into());
+    }
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+    let output = Command::new("/usr/bin/ssh")
+        .args([
+            "-i",
+            &format!("{home}/{STATS_KEY}"),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPath=none",
+            STATS_HOST,
+            &format!(
+                "python3 -I -c \"exec(bytes.fromhex('{}').decode())\" {}",
+                hex(INCREMENT_SCRIPT),
+                day
+            ),
+        ])
+        .output()
+        .map_err(|e| format!("Cannot start ssh: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    let out = String::from_utf8_lossy(&output.stdout);
+    let msg = if err.trim().is_empty() { out.trim() } else { err.trim() };
+    Err(if msg.is_empty() {
+        "Could not add a rep".into()
+    } else {
+        msg.to_string()
+    })
+}
+
+/// Adds one Pull up rep on `day` through the Fitness API on the home server.
+#[tauri::command]
+async fn increment_reps(day: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || increment_reps_now(&day))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+struct VaultFile {
+    name: String,
+    folder: String,
+    mtime: u64,
+}
+
+fn collect_vault_files(root: &Path, dir: &Path, out: &mut Vec<VaultFile>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_hidden(&path) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() {
+            if entry.file_name().to_string_lossy() == "node_modules" {
+                continue;
+            }
+            collect_vault_files(root, &path, out);
+        } else if ft.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase());
+            let name = match ext.as_deref() {
+                Some("md") => path.file_stem().and_then(|s| s.to_str()).map(str::to_string),
+                Some("canvas" | "pdf") => path.file_name().and_then(|s| s.to_str()).map(str::to_string),
+                _ => None,
+            };
+            let Some(name) = name else { continue };
+            let folder = path
+                .parent()
+                .and_then(|p| p.strip_prefix(root).ok())
+                .map(|p| {
+                    let s = p.to_string_lossy().replace('\\', "/");
+                    if s.is_empty() { s } else { format!("{s}/") }
+                })
+                .unwrap_or_default();
+            let mtime = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(VaultFile { name, folder, mtime });
+        }
+    }
+}
+
+/// List linkable notes/files across the entire Obsidian vault, most recently modified first.
+#[tauri::command]
+fn list_vault_files(vault: String) -> Result<Vec<VaultFile>, String> {
+    let root = fs::canonicalize(&vault).map_err(|e| format!("Cannot open {vault}: {e}"))?;
+    let mut files = Vec::new();
+    collect_vault_files(&root, &root, &mut files);
+    files.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| a.name.cmp(&b.name)));
+    Ok(files)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![load_vault, save_task, create_task, rename_task, trash_task, watch_activity])
+        .invoke_handler(tauri::generate_handler![
+            load_vault,
+            save_task,
+            create_task,
+            rename_task,
+            trash_task,
+            find_image,
+            save_image,
+            copy_image,
+            list_vault_files,
+            watch_activity,
+            increment_reps
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_, event| {
@@ -601,11 +935,29 @@ mod tests {
         fs::write(&f, "old").unwrap();
         let path = f.to_string_lossy().into_owned();
         let m = mtime_ms(&f);
-        assert!(save_task(path.clone(), "x".into(), m + 1).is_err());
+        assert!(save_task(path.clone(), "x".into(), m + 1, None).is_err());
         assert_eq!(fs::read_to_string(&f).unwrap(), "old");
-        let m2 = save_task(path.clone(), "new".into(), m).unwrap();
+        let m2 = save_task(path.clone(), "new".into(), m, None).unwrap();
         assert_eq!(fs::read_to_string(&f).unwrap(), "new");
-        assert!(save_task(dir.join("b.txt").to_string_lossy().into_owned(), "x".into(), m2).is_err());
+        assert!(save_task(dir.join("b.txt").to_string_lossy().into_owned(), "x".into(), m2, None).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_allows_touched_unchanged_file() {
+        let dir = std::env::temp_dir().join(format!("tn-touch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.md");
+        fs::write(&f, "old").unwrap();
+        let path = f.to_string_lossy().into_owned();
+        let stale = mtime_ms(&f) - 1000;
+        // Same text, new mtime (an iCloud or Obsidian touch): the save goes through.
+        assert!(save_task(path.clone(), "new".into(), stale, Some("old".into())).is_ok());
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+        // Different text: the save is refused and the file stays as it is.
+        assert!(save_task(path.clone(), "x".into(), stale, Some("old".into())).is_err());
+        assert!(save_task(path.clone(), "x".into(), stale, None).is_err());
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new");
         fs::remove_dir_all(&dir).unwrap();
     }
 

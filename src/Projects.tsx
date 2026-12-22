@@ -155,7 +155,7 @@ export default function Projects({
           </p>
         </div>
         <p className="pj-keys muted">
-          <kbd>⌘⇧P</kbd> status · priority · delete <span>·</span> <kbd>←</kbd> <kbd>→</kbd> features <kbd>x</kbd> next status <kbd>d</kbd> delete <kbd>↵</kbd> open
+          <kbd>⌘K</kbd> status · priority · delete <span>·</span> <kbd>←</kbd> <kbd>→</kbd> features <kbd>x</kbd> next status <kbd>d</kbd> delete <kbd>↵</kbd> open
         </p>
       </header>
 

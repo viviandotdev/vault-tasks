@@ -30,7 +30,7 @@ type Props = {
   onOpenTask: (task: Task) => void;
   onOpenProject: (row: ProjectRow) => void;
   onAllProjects: () => void;
-  onAllTasks: () => void;
+  onAllTasks: (tab: Tab) => void;
   onNewTask: () => void;
 };
 
@@ -246,7 +246,7 @@ export default function AreaHome(props: Props) {
               </ul>
             )}
             <div className="ah-foot">
-              <button className="ah-link" onClick={props.onAllTasks}>
+              <button className="ah-link" onClick={() => props.onAllTasks(tab)}>
                 {lists[tab].length > shown.length ? `View all ${lists[tab].length}` : "All tasks"} ›
               </button>
             </div>
